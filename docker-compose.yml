@@ -1,0 +1,28 @@
+services:
+  lab-app:
+    build: ./app
+    container_name: owasp-week-lab-app
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      NODE_ENV: development
+      SESSION_SECRET: lab-secret-do-not-use
+      INTERNAL_SERVICE_URL: http://mock-internal:8090
+    depends_on:
+      - mock-internal
+    networks:
+      - lab-net
+    restart: unless-stopped
+
+  mock-internal:
+    build: ./mock-internal
+    container_name: owasp-week-lab-mock
+    expose:
+      - "8090"
+    networks:
+      - lab-net
+    restart: unless-stopped
+
+networks:
+  lab-net:
+    driver: bridge
