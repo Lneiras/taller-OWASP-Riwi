@@ -1,0 +1,185 @@
+diff --git a/app/server.js b/app/server.js
+index b470f8e..8306835 100644
+--- a/app/server.js
++++ b/app/server.js
+@@ -8,12 +8,18 @@ app.use(express.urlencoded({ extended: true }));
+ app.use(express.json());
+ app.use(express.static(path.join(__dirname, 'public')));
+ 
+-// Deliberately weak, lab-only session implementation and demo data.
+-const sessions = new Map();
++// DÍA 1 (A02): las contraseñas ya NO se guardan en texto plano.
++// Cada usuario tiene "scrypt$<salt>$<hash>": salt aleatorio de 16 bytes + hash scrypt de 64 bytes.
++// scrypt viene incluido en el módulo 'crypto' de Node (no hace falta instalar nada).
++const sessions = new Map(); // sid -> { userId, expiresAt }
++const SESSION_TTL_MS = 30 * 60 * 1000; // A07: la sesión expira a los 30 minutos
+ const users = [
+-  { id: 1, username: 'alice', password: 'alice123', role: 'user', displayName: 'Alice Demo' },
+-  { id: 2, username: 'bob', password: 'bob123', role: 'user', displayName: 'Bob Demo' },
+-  { id: 3, username: 'admin', password: 'admin123', role: 'admin', displayName: 'Admin Demo' }
++  { id: 1, username: 'alice', role: 'user', displayName: 'Alice Demo',
++    passwordHash: 'scrypt$f5523e51bc58b4983e2d232fb42ccb3f$44610f82d8a67bd7bf226a2f1adbe4c25f9895ada18784506694548a794429c8c1e2c2ac37688ffb9e21a3c418a6abea64a1a5860f00e80089e00e9abef6a4ee' },
++  { id: 2, username: 'bob', role: 'user', displayName: 'Bob Demo',
++    passwordHash: 'scrypt$f0f7de609648662f3257a66b596b42de$65f90b2714aba9c59c40b4a46d81e1210e68fefc1a6445520e3ee2f941ddce70544434962a13d1be39b10006d2f3dfef6f3659323c7e2920afa5796b6d343a7a' },
++  { id: 3, username: 'admin', role: 'admin', displayName: 'Admin Demo',
++    passwordHash: 'scrypt$db2392ccb709ba3a72200f349d93b238$063c1b6b1bc56611449f083f757f114969c68ed8d647e75583586a7a9692e9ffe7588aaabe3c1f5a80131fe47657ed36cc80af8b281a38292897d7841e95350b' }
+ ];
+ const invoices = [
+   { id: 1001, ownerId: 1, amount: 425000, description: 'Laptop purchase', status: 'pending' },
+@@ -27,15 +33,60 @@ const uploads = [];
+ function page(title, body) {
+   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><link rel="stylesheet" href="/style.css"></head><body><header><h1>OWASP Week Lab</h1><nav><a href="/">Home</a> | <a href="/login">Login</a> | <a href="/dashboard">Dashboard</a> | <a href="/labs">Labs</a> | <a href="/logout">Logout</a></nav></header><main>${body}</main><footer>Intentionally vulnerable training app. Use locally only.</footer></body></html>`;
+ }
+-function currentUser(req) {
+-  const sid = req.cookies?.sid || req.headers['x-lab-session'];
+-  return sid ? sessions.get(sid) : null;
++// DÍA 1: se eliminó currentUser(), que aceptaba la sesión también por la cabecera
++// 'x-lab-session' (un segundo canal de sesión innecesario). Solo se usa la cookie.
++
++// Lee el valor de la cookie "sid" (el regex exige inicio o "; " antes de sid=).
++function getSid(req) {
++  const raw = req.headers.cookie || '';
++  const match = raw.match(/(?:^|;\s*)sid=([a-f0-9]+)/);
++  return match ? match[1] : null;
+ }
+-// Lab helper: cookies are intentionally parsed manually and not protected.
++// Devuelve el usuario de la sesión, o null si no existe o ya expiró.
+ function cookieSession(req) {
+-  const raw = req.headers.cookie || '';
+-  const match = raw.match(/sid=([^;]+)/);
+-  return match ? sessions.get(match[1]) : null;
++  const sid = getSid(req);
++  if (!sid) return null;
++  const session = sessions.get(sid);
++  if (!session) return null;
++  if (Date.now() > session.expiresAt) { // A07: sesión vencida -> se borra en el servidor
++    sessions.delete(sid);
++    return null;
++  }
++  return users.find(u => u.id === session.userId) || null;
++}
++
++// A02: verifica la contraseña recalculando scrypt con el mismo salt.
++// timingSafeEqual compara en tiempo constante (no revela cuántos bytes coinciden).
++function verifyPassword(password, stored) {
++  const [, saltHex, hashHex] = stored.split('$');
++  const expected = Buffer.from(hashHex, 'hex');
++  const actual = crypto.scryptSync(String(password), Buffer.from(saltHex, 'hex'), expected.length);
++  return crypto.timingSafeEqual(actual, expected);
++}
++// Hash "falso" para usuarios que no existen: así el tiempo de respuesta es similar
++// exista o no el usuario, y no se puede adivinar qué usernames son válidos.
++const DUMMY_HASH = users[0].passwordHash;
++
++// A07: limitador de intentos en memoria (sin librerías).
++// Tras 5 fallos seguidos, la cuenta queda bloqueada 15 minutos.
++const MAX_FAILED = 5;
++const LOCK_MS = 15 * 60 * 1000;
++const failedLogins = new Map(); // username -> { count, lockedUntil }
++function isLocked(username) {
++  const entry = failedLogins.get(username);
++  return Boolean(entry && entry.lockedUntil > Date.now());
++}
++function registerFailure(username) {
++  const entry = failedLogins.get(username) || { count: 0, lockedUntil: 0 };
++  entry.count += 1;
++  if (entry.count >= MAX_FAILED) { entry.lockedUntil = Date.now() + LOCK_MS; entry.count = 0; }
++  failedLogins.set(username, entry);
++}
++
++// A07/A05: flags de la cookie. Secure solo en producción porque en local se usa http.
++function cookieFlags(maxAgeSeconds) {
++  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
++  return `Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSeconds}${secure}`;
+ }
+ function logEvent(req, event, detail) {
+   // A09: logs contain untrusted strings and are exposed to the viewer route.
+@@ -48,29 +99,63 @@ function requireLogin(req, res, next) {
+   req.user = user;
+   next();
+ }
+-app.get('/', (req, res) => res.send(page('Home', `<h2>Training portal</h2><p>Demo users are listed on the login page.</p><ul><li><a href="/labs">Lab index</a></li><li><a href="/login">Sign in</a></li></ul><p>Nothing here is connected to real data.</p>`)));
+-app.get('/login', (req, res) => res.send(page('Login', `<h2>Login</h2><p>Demo accounts: alice/alice123, bob/bob123, admin/admin123</p><form method="post"><label>Username <input name="username"></label><label>Password <input name="password" type="password"></label><button>Login</button></form>`)));
++// DÍA 1 (A07): ya no se muestran las credenciales demo en Home ni en Login (siguen en el README del lab).
++app.get('/', (req, res) => res.send(page('Home', `<h2>Training portal</h2><p>Demo users are documented in the lab README.</p><ul><li><a href="/labs">Lab index</a></li><li><a href="/login">Sign in</a></li></ul><p>Nothing here is connected to real data.</p>`)));
++app.get('/login', (req, res) => res.send(page('Login', `<h2>Login</h2><form method="post"><label>Username <input name="username"></label><label>Password <input name="password" type="password"></label><button>Login</button></form>`)));
+ app.post('/login', (req, res) => {
+-  // A07: weak demo authentication: plaintext password comparison, no rate limit, verbose error.
+-  const user = users.find(u => u.username === req.body.username && u.password === req.body.password);
+-  logEvent(req, 'login_attempt', req.body.username || '(blank)');
+-  if (!user) return res.status(401).send(page('Login failed', `<p>Login failed for ${req.body.username}. User record or password is incorrect.</p><a href="/login">Try again</a>`));
+-  const sid = crypto.randomBytes(8).toString('hex');
+-  sessions.set(sid, user);
+-  res.setHeader('Set-Cookie', `sid=${sid}; Path=/`); // A02/A05: no HttpOnly/Secure/SameSite
++  const username = String(req.body.username || '');
++  const password = String(req.body.password || '');
++  logEvent(req, 'login_attempt', username || '(blank)');
++
++  // A07: si la cuenta está bloqueada, se responde 429 sin siquiera verificar la clave.
++  if (isLocked(username)) {
++    return res.status(429).send(page('Login locked', '<p>Too many failed attempts. Try again later.</p><a href="/login">Back</a>'));
++  }
++
++  // A02: se compara contra el hash, nunca contra texto plano.
++  const user = users.find(u => u.username === username);
++  const ok = verifyPassword(password, user ? user.passwordHash : DUMMY_HASH) && Boolean(user);
++  if (!ok) {
++    registerFailure(username);
++    // A07: mensaje genérico; no se refleja el username (evita enumeración y XSS).
++    return res.status(401).send(page('Login failed', '<p>Invalid username or password.</p><a href="/login">Try again</a>'));
++  }
++  failedLogins.delete(username); // login correcto: se reinicia el contador
++
++  // A07: si venía con una sesión previa, se destruye (rotación de sesión).
++  const oldSid = getSid(req);
++  if (oldSid) sessions.delete(oldSid);
++
++  // A07: sid de 32 bytes aleatorios (256 bits) en vez de 8 bytes (64 bits).
++  const sid = crypto.randomBytes(32).toString('hex');
++  sessions.set(sid, { userId: user.id, expiresAt: Date.now() + SESSION_TTL_MS });
++  // A07/A05: HttpOnly (JS no puede leerla), SameSite=Strict (mitiga CSRF), Max-Age (expira).
++  res.setHeader('Set-Cookie', `sid=${sid}; ${cookieFlags(SESSION_TTL_MS / 1000)}`);
+   res.redirect('/dashboard');
+ });
+ app.get('/logout', (req, res) => {
+-  const user = cookieSession(req); const raw = req.headers.cookie || ''; const m = raw.match(/sid=([^;]+)/);
+-  if (m) sessions.delete(m[1]);
+-  res.setHeader('Set-Cookie', 'sid=; Path=/'); res.redirect('/');
++  const sid = getSid(req);
++  if (sid) sessions.delete(sid); // se invalida la sesión en el servidor, no solo en el navegador
++  res.setHeader('Set-Cookie', `sid=; ${cookieFlags(0)}`); // Max-Age=0 borra la cookie
++  res.redirect('/');
+ });
+-app.get('/dashboard', requireLogin, (req, res) => res.send(page('Dashboard', `<h2>Welcome ${req.user.displayName}</h2><p>Role: ${req.user.role}</p><p><a href="/invoice?id=1001">View invoice 1001</a> (access control exercise)</p><a href="/labs">Explore labs</a>`)));
++// DÍA 1: el enlace apuntaba a /invoice (ruta inexistente); se corrige a /lab/access.
++app.get('/dashboard', requireLogin, (req, res) => res.send(page('Dashboard', `<h2>Welcome ${req.user.displayName}</h2><p>Role: ${req.user.role}</p><p><a href="/lab/access?id=1001">View invoice 1001</a> (access control exercise)</p><a href="/labs">Explore labs</a>`)));
+ app.get('/labs', (req, res) => res.send(page('Labs', `<h2>Lab menu</h2><ol><li><a href="/lab/access?id=1001">A01 Broken Access Control</a></li><li><a href="/lab/injection">A03 Injection (simulated query)</a></li><li><a href="/lab/xss">A03 Injection: XSS</a></li><li><a href="/lab/crypto">A02 Cryptographic Failures</a></li><li><a href="/lab/design">A04 Insecure Design</a></li><li><a href="/lab/config">A05 Security Misconfiguration</a></li><li><a href="/lab/components">A06 Vulnerable/Outdated Components</a></li><li><a href="/lab/auth">A07 Identification and Authentication Failures</a></li><li><a href="/lab/integrity">A08 Software/Data Integrity Failures</a></li><li><a href="/lab/logs">A09 Security Logging and Monitoring Failures</a></li><li><a href="/lab/ssrf">A10 Server-Side Request Forgery (restricted mock)</a></li></ol>`)));
+-// A01: invoice ID is accepted without checking ownership or role.
++// DÍA 1 (A01): autorización por objeto en el servidor.
+ app.get('/lab/access', requireLogin, (req, res) => {
+-  const invoice = invoices.find(i => i.id == req.query.id);
+-  if (!invoice) return res.status(404).send('Not found');
++  // 1) Validar el formato: solo dígitos. Evita comparaciones flojas tipo "1002 " == 1002.
++  const rawId = String(req.query.id || '');
++  if (!/^\d{1,10}$/.test(rawId)) return res.status(400).send(page('Bad request', '<p>Invalid invoice id.</p>'));
++  const invoice = invoices.find(i => i.id === Number(rawId));
++
++  // 2) Verificar propiedad: el dueño o un admin. Si no, 404 (igual que "no existe")
++  //    para no confirmar a un atacante qué IDs son válidos.
++  const canSee = invoice && (invoice.ownerId === req.user.id || req.user.role === 'admin');
++  if (!canSee) {
++    logEvent(req, 'access_denied', `user=${req.user.id} invoice=${rawId}`);
++    return res.status(404).send(page('Not found', '<p>Invoice not found.</p>'));
++  }
+   res.send(page('Access Control', `<h2>Invoice #${invoice.id}</h2><p>Owner ID: ${invoice.ownerId}</p><p>Amount: $${invoice.amount}</p><p>Description: ${invoice.description}</p><p>Status: ${invoice.status}</p><p>Hint: authorization should verify ownership on the server, not just the ID.</p>`));
+ });
+ // A03: query behavior is intentionally simulated, not executed against a real SQL engine.
+@@ -85,7 +170,7 @@ app.get('/lab/xss', (req, res) => {
+   // A03: output is inserted into HTML without escaping.
+   res.send(page('XSS', `<h2>Guestbook preview</h2><form><input name="text"><button>Render</button></form><p>Message: ${text}</p><p>Submit a harmless HTML marker to observe the rendering issue.</p>`));
+ });
+-app.get('/lab/crypto', (req, res) => res.send(page('Crypto', `<h2>Cryptographic failures</h2><p>Demo account secrets are stored in plaintext in server.js.</p><pre>alice: alice123\nbob: bob123\nadmin: admin123</pre><p>Task: propose a secure password storage and secrets-management design. Do not reuse these values.</p>`)));
++app.get('/lab/crypto', (req, res) => res.send(page('Crypto', `<h2>Cryptographic failures</h2><p>DÍA 1 (A02): passwords are now stored as salted scrypt hashes and verified with a constant-time comparison. No password or hash is displayed by this page.</p>`)));
+ app.get('/lab/design', (req, res) => res.send(page('Design', `<h2>Insecure design: coupon workflow</h2><p>Coupon code <strong>WEEK100</strong> grants a 100% discount in this toy simulation. The request has no customer, cart, or redemption limit.</p><form method="post"><input name="coupon" value="WEEK100"><button>Apply</button></form><p id="result">No discount applied yet.</p><p>Hint: think about threat modeling, business rules, replay, and abuse cases.</p>`)));
+ app.post('/lab/design', (req, res) => {
+   const coupon = String(req.body.coupon || '');
