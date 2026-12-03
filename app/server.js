@@ -33,6 +33,18 @@ const uploads = [];
 function page(title, body) {
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><link rel="stylesheet" href="/style.css"></head><body><header><h1>OWASP Week Lab</h1><nav><a href="/">Home</a> | <a href="/login">Login</a> | <a href="/dashboard">Dashboard</a> | <a href="/labs">Labs</a> | <a href="/logout">Logout</a></nav></header><main>${body}</main><footer>Intentionally vulnerable training app. Use locally only.</footer></body></html>`;
 }
+// DÍA 2 (A03/XSS): codificación de salida para HTML.
+// Convierte los caracteres especiales en entidades, así el navegador los MUESTRA como texto
+// y no los interpreta como etiquetas o atributos.
+// Sirve para texto HTML y para atributos entre comillas (por eso también escapa " y ').
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;') // primero &, para no escapar dos veces lo que ya se escapó
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 // DÍA 1: se eliminó currentUser(), que aceptaba la sesión también por la cabecera
 // 'x-lab-session' (un segundo canal de sesión innecesario). Solo se usa la cookie.
 
@@ -158,24 +170,82 @@ app.get('/lab/access', requireLogin, (req, res) => {
   }
   res.send(page('Access Control', `<h2>Invoice #${invoice.id}</h2><p>Owner ID: ${invoice.ownerId}</p><p>Amount: $${invoice.amount}</p><p>Description: ${invoice.description}</p><p>Status: ${invoice.status}</p><p>Hint: authorization should verify ownership on the server, not just the ID.</p>`));
 });
-// A03: query behavior is intentionally simulated, not executed against a real SQL engine.
-app.get('/lab/injection', (req, res) => {
+// DÍA 2 (A03 - D2-01): el buscador ya no "simula" la inyección.
+// Antes: si q contenía "' OR '1'='1" se devolvían todos los usuarios, y la detección era una
+// lista negra fácil de esquivar. Ahora: 1) exige sesión, 2) valida q con una lista de PERMITIDOS,
+// 3) busca por igualdad exacta, y la entrada nunca cambia la lógica de la búsqueda.
+// En una base de datos real, el equivalente es una consulta parametrizada:
+//   db.query('SELECT username, role FROM users WHERE username = $1', [q])
+// El driver envía q como un DATO separado de la consulta, así nunca se ejecuta como SQL.
+const USERNAME_PATTERN = /^[a-zA-Z0-9_]{1,30}$/; // solo letras, números y _, máximo 30
+app.get('/lab/injection', requireLogin, (req, res) => {
   const q = String(req.query.q || '');
-  let found = users.filter(u => u.username.toLowerCase() === q.toLowerCase()).map(u => ({ username: u.username, role: u.role }));
-  if (q.includes("' OR '1'='1") || q.includes('OR 1=1')) found = users.map(u => ({ username: u.username, role: u.role }));
-  res.send(page('Injection', `<h2>Search users (query simulator)</h2><form><input name="q" value="${q}"><button>Search</button></form><pre>${JSON.stringify(found, null, 2)}</pre><p>Input is handled by an unsafe query simulator, not SQL.</p>`));
+  let found = [];
+  if (q !== '') {
+    // Comillas, espacios o símbolos no son válidos en un username: se rechaza sin reflejar la entrada.
+    if (!USERNAME_PATTERN.test(q)) {
+      return res.status(400).send(page('Bad request', '<p>Invalid search. Use only letters, numbers and _ (max 30).</p><a href="/lab/injection">Back</a>'));
+    }
+    found = users
+      .filter(u => u.username.toLowerCase() === q.toLowerCase())
+      .map(u => ({ username: u.username, role: u.role }));
+  }
+  // DÍA 2 (XSS - D2-02): q se escapa en el atributo value y el resultado en el <pre>.
+  // Aunque q ya está validada, escapar la salida es la defensa que nunca se omite (defensa en profundidad).
+  res.send(page('Injection', `<h2>Search users</h2><form><input name="q" value="${escapeHtml(q)}"><button>Search</button></form><pre>${escapeHtml(JSON.stringify(found, null, 2))}</pre>`));
 });
 app.get('/lab/xss', (req, res) => {
   const text = String(req.query.text || '');
-  // A03: output is inserted into HTML without escaping.
-  res.send(page('XSS', `<h2>Guestbook preview</h2><form><input name="text"><button>Render</button></form><p>Message: ${text}</p><p>Submit a harmless HTML marker to observe the rendering issue.</p>`));
+  // DÍA 2 (A03/XSS - D2-02): se escapa la salida. Ahora "<b>" llega como "&lt;b&gt;"
+  // y el navegador lo muestra como texto, en vez de crear una etiqueta o ejecutar un script.
+  res.send(page('XSS', `<h2>Guestbook preview</h2><form><input name="text"><button>Render</button></form><p>Message: ${escapeHtml(text)}</p><p>Submit a harmless HTML marker to observe the rendering issue.</p>`));
 });
 app.get('/lab/crypto', (req, res) => res.send(page('Crypto', `<h2>Cryptographic failures</h2><p>DÍA 1 (A02): passwords are now stored as salted scrypt hashes and verified with a constant-time comparison. No password or hash is displayed by this page.</p>`)));
-app.get('/lab/design', (req, res) => res.send(page('Design', `<h2>Insecure design: coupon workflow</h2><p>Coupon code <strong>WEEK100</strong> grants a 100% discount in this toy simulation. The request has no customer, cart, or redemption limit.</p><form method="post"><input name="coupon" value="WEEK100"><button>Apply</button></form><p id="result">No discount applied yet.</p><p>Hint: think about threat modeling, business rules, replay, and abuse cases.</p>`)));
-app.post('/lab/design', (req, res) => {
-  const coupon = String(req.body.coupon || '');
-  const discount = coupon === 'WEEK100' ? 100 : 0;
-  res.send(page('Coupon', `<h2>Coupon result</h2><p>Coupon: ${coupon}</p><p>Discount: ${discount}%</p><p>Exercise: enforce eligibility, expiration, single-use redemption, and server-side calculations.</p>`));
+
+// DÍA 2 (A04 - D2-03): el cupón deja de ser un texto quemado en la lógica y pasa a ser
+// un DATO con reglas de negocio que el servidor hace cumplir.
+const coupons = new Map([
+  ['WEEK100', {
+    percent: 100,                                               // % de descuento
+    expiresAt: new Date('2026-12-07T23:59:59-05:00').getTime(), // vigencia: hasta el cierre de la semana del taller
+    eligibleRoles: ['user']                                     // solo clientes; las cuentas admin (personal) no lo canjean
+  }]
+]);
+const redeemedCoupons = new Set(); // canjes hechos, guardados como "userId:CODIGO" -> un uso por usuario
+// El total lo define el servidor: nunca se acepta un precio ni un descuento enviado por el cliente.
+// En un sistema real saldría del carrito del usuario guardado en la base de datos.
+const DEMO_CART_TOTAL = 120000;
+const COUPON_PATTERN = /^[A-Z0-9]{4,20}$/; // formato válido de un código de cupón
+
+// El GET ya no publica el código del cupón y exige sesión.
+app.get('/lab/design', requireLogin, (req, res) => res.send(page('Design', `<h2>Coupon workflow</h2><p>Cart total: $${DEMO_CART_TOTAL}</p><form method="post"><label>Coupon code <input name="coupon"></label><button>Apply</button></form>`)));
+
+app.post('/lab/design', requireLogin, (req, res) => {
+  // Normalizar: sin espacios y en mayúsculas, así "week100 " y "WEEK100" son el mismo cupón.
+  const code = String(req.body.coupon || '').trim().toUpperCase();
+  const coupon = COUPON_PATTERN.test(code) ? coupons.get(code) : undefined;
+
+  // 1) Existe y está vigente. Mismo mensaje en los dos casos: no se confirma qué códigos son reales.
+  if (!coupon || Date.now() > coupon.expiresAt) {
+    return res.status(400).send(page('Coupon', '<p>Invalid or expired coupon.</p><a href="/lab/design">Back</a>'));
+  }
+  // 2) Elegibilidad: el rol del usuario debe estar permitido.
+  if (!coupon.eligibleRoles.includes(req.user.role)) {
+    return res.status(403).send(page('Coupon', '<p>This account is not eligible for this coupon.</p><a href="/lab/design">Back</a>'));
+  }
+  // 3) Un solo uso por usuario.
+  const redemptionKey = `${req.user.id}:${code}`;
+  if (redeemedCoupons.has(redemptionKey)) {
+    return res.status(409).send(page('Coupon', '<p>This coupon has already been used.</p><a href="/lab/design">Back</a>'));
+  }
+  // Se registra el canje ANTES de responder, para que no pueda usarse otra vez.
+  redeemedCoupons.add(redemptionKey);
+
+  // 4) Cálculo en el servidor, con el total del servidor.
+  const discountAmount = Math.round(DEMO_CART_TOTAL * coupon.percent / 100);
+  const finalTotal = DEMO_CART_TOTAL - discountAmount;
+  // DÍA 2 (XSS - D2-02): se muestra el código ya validado y escapado, nunca la entrada cruda.
+  res.send(page('Coupon', `<h2>Coupon result</h2><p>Coupon: ${escapeHtml(code)}</p><p>Discount: ${coupon.percent}% (-$${discountAmount})</p><p>Total to pay: $${finalTotal}</p>`));
 });
 app.get('/lab/config', (req, res) => res.send(page('Misconfiguration', `<h2>Security misconfiguration</h2><p>Debug details: NODE_ENV=${process.env.NODE_ENV}</p><pre>${JSON.stringify({headers: req.headers, env: {NODE_ENV: process.env.NODE_ENV, SESSION_SECRET: process.env.SESSION_SECRET}}, null, 2)}</pre><p>Exercise: remove unnecessary disclosure and add secure headers/error handling.</p>`)));
 app.get('/lab/components', (req, res) => res.send(page('Components', `<h2>Dependency review</h2><p>Run <code>npm audit</code> and inspect package.json / lockfile. Identify lifecycle, patching, pinning, and inventory gaps.</p><p>This training image is intentionally kept on a current base image to avoid shipping a known exploitable system library. The dependency review exercise is conceptual and report-based.</p><pre>${fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')}</pre>`)));
