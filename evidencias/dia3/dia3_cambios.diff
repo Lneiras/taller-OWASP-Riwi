@@ -1,0 +1,206 @@
+diff --git a/app/.dockerignore b/app/.dockerignore
+new file mode 100644
+index 0000000..ee2bb1d
+--- /dev/null
++++ b/app/.dockerignore
+@@ -0,0 +1,10 @@
++# DÍA 3 (A05/A08 - D3-03): archivos que NO deben entrar a la imagen.
++# node_modules se instala dentro de la imagen con npm ci (no se copian módulos del equipo local).
++node_modules
++npm-debug.log
++# Archivos de construcción que la app no necesita en tiempo de ejecución.
++Dockerfile
++.dockerignore
++# Secretos locales: si algún día existe un .env, nunca debe quedar dentro de la imagen.
++.env
++.env.*
+diff --git a/app/Dockerfile b/app/Dockerfile
+index bca8f8d..c1f0647 100644
+--- a/app/Dockerfile
++++ b/app/Dockerfile
+@@ -1,7 +1,14 @@
+-FROM node:22-alpine
++# DÍA 3 (A06/A08 - D3-03): imagen base fijada por DIGEST.
++# La etiqueta "22-alpine" cambia con el tiempo; el digest (sha256) identifica UNA imagen exacta,
++# así cada build usa el mismo sistema base. Tradeoff: los parches de la imagen ya no llegan solos;
++# hay que actualizar el digest a propósito (revisión periódica del plan de actualización).
++FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a
+ WORKDIR /app
+-COPY package*.json ./
+-RUN npm install --omit=dev
++# DÍA 3 (D3-03): se copia el lockfile versionado y se instala con "npm ci":
++# instala EXACTAMENTE lo que dice package-lock.json, verifica el hash "integrity" de cada paquete
++# y falla si package.json y el lockfile no coinciden (en vez de resolver versiones nuevas en silencio).
++COPY package.json package-lock.json ./
++RUN npm ci --omit=dev
+ COPY . .
+ USER node
+ EXPOSE 8080
+diff --git a/app/package.json b/app/package.json
+index f190df9..889e500 100644
+--- a/app/package.json
++++ b/app/package.json
+@@ -4,5 +4,5 @@
+   "description": "Intentionally vulnerable local OWASP training app",
+   "main": "server.js",
+   "scripts": {"start": "node server.js"},
+-  "dependencies": {"express": "4.21.2"}
++  "dependencies": {"express": "^4.22.3"}
+ }
+diff --git a/app/server.js b/app/server.js
+index 034a284..180a194 100644
+--- a/app/server.js
++++ b/app/server.js
+@@ -1,11 +1,33 @@
+ const express = require('express');
+ const crypto = require('crypto');
+-const fs = require('fs');
++// DÍA 3 (A06 - D3-03): se quitó require('fs'); solo lo usaba /lab/components para leer package.json.
+ const path = require('path');
+ 
+ const app = express();
+-app.use(express.urlencoded({ extended: true }));
+-app.use(express.json());
++
++// DÍA 3 (A05 - D3-02): Express ya no anuncia "X-Powered-By: Express" en cada respuesta.
++// No es una defensa por sí sola, pero no hay razón para regalarle al atacante el framework.
++app.disable('x-powered-by');
++
++// DÍA 3 (A05 - D3-02): cabeceras de seguridad en TODAS las respuestas (sin librerías).
++// Va antes de express.static para que los archivos estáticos también las reciban.
++app.use((req, res, next) => {
++  // CSP: solo se cargan recursos del propio sitio y no se ejecutan scripts en línea.
++  // Es la segunda barrera contra XSS si algún día se olvida un escapeHtml.
++  res.setHeader('Content-Security-Policy',
++    "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
++  res.setHeader('X-Content-Type-Options', 'nosniff'); // el navegador no "adivina" el tipo de archivo
++  res.setHeader('X-Frame-Options', 'DENY');           // no se puede cargar en un iframe (clickjacking)
++  res.setHeader('Referrer-Policy', 'no-referrer');    // no se envía la URL de origen a otros sitios
++  next();
++});
++
++// DÍA 3 (A06 - D3-03): límite de tamaño del cuerpo y parser "simple" de formularios.
++// - limit: un cuerpo de más de 10 KB se rechaza con 413 (reduce el impacto de los DoS de body-parser).
++// - extended: false usa el módulo querystring de Node en vez de qs (menos superficie de ataque);
++//   ninguna ruta necesita objetos anidados en el formulario.
++app.use(express.urlencoded({ extended: false, limit: '10kb' }));
++app.use(express.json({ limit: '10kb' }));
+ app.use(express.static(path.join(__dirname, 'public')));
+ 
+ // DÍA 1 (A02): las contraseñas ya NO se guardan en texto plano.
+@@ -111,6 +133,14 @@ function requireLogin(req, res, next) {
+   req.user = user;
+   next();
+ }
++// DÍA 3 (A05 - D3-01 y A06 - D3-03): las páginas de diagnóstico son solo para administradores.
++// Se usa DESPUÉS de requireLogin, porque necesita req.user.
++function requireAdmin(req, res, next) {
++  if (req.user.role !== 'admin') {
++    return res.status(403).send(page('Forbidden', '<p>This page is only available to administrators.</p>'));
++  }
++  next();
++}
+ // DÍA 1 (A07): ya no se muestran las credenciales demo en Home ni en Login (siguen en el README del lab).
+ app.get('/', (req, res) => res.send(page('Home', `<h2>Training portal</h2><p>Demo users are documented in the lab README.</p><ul><li><a href="/labs">Lab index</a></li><li><a href="/login">Sign in</a></li></ul><p>Nothing here is connected to real data.</p>`)));
+ app.get('/login', (req, res) => res.send(page('Login', `<h2>Login</h2><form method="post"><label>Username <input name="username"></label><label>Password <input name="password" type="password"></label><button>Login</button></form>`)));
+@@ -247,11 +277,52 @@ app.post('/lab/design', requireLogin, (req, res) => {
+   // DÍA 2 (XSS - D2-02): se muestra el código ya validado y escapado, nunca la entrada cruda.
+   res.send(page('Coupon', `<h2>Coupon result</h2><p>Coupon: ${escapeHtml(code)}</p><p>Discount: ${coupon.percent}% (-$${discountAmount})</p><p>Total to pay: $${finalTotal}</p>`));
+ });
+-app.get('/lab/config', (req, res) => res.send(page('Misconfiguration', `<h2>Security misconfiguration</h2><p>Debug details: NODE_ENV=${process.env.NODE_ENV}</p><pre>${JSON.stringify({headers: req.headers, env: {NODE_ENV: process.env.NODE_ENV, SESSION_SECRET: process.env.SESSION_SECRET}}, null, 2)}</pre><p>Exercise: remove unnecessary disclosure and add secure headers/error handling.</p>`)));
+-app.get('/lab/components', (req, res) => res.send(page('Components', `<h2>Dependency review</h2><p>Run <code>npm audit</code> and inspect package.json / lockfile. Identify lifecycle, patching, pinning, and inventory gaps.</p><p>This training image is intentionally kept on a current base image to avoid shipping a known exploitable system library. The dependency review exercise is conceptual and report-based.</p><pre>${fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')}</pre>`)));
++// DÍA 3 (A05 - D3-01): la página de diagnóstico ya no vuelca req.headers ni variables de entorno.
++// Antes mostraba la cabecera Cookie (el sid, saltándose HttpOnly) y SESSION_SECRET, a cualquiera.
++// Ahora: 1) exige sesión de admin, 2) muestra SOLO datos elegidos uno por uno (lista de permitidos),
++// nunca objetos completos, porque cualquier cabecera o variable nueva se filtraría sola.
++// SESSION_SECRET se eliminó del docker-compose.yml: el código no lo usaba para nada.
++app.get('/lab/config', requireLogin, requireAdmin, (req, res) => res.send(page('Configuration', `<h2>Runtime configuration</h2><p>Environment: ${escapeHtml(process.env.NODE_ENV || 'not set')}</p><p>Node.js: ${escapeHtml(process.version)}</p><p>Request headers, cookies and secrets are never displayed.</p>`)));
++
++// DÍA 3 (A06 - D3-03): ya no se publica package.json (era un inventario de versiones para el atacante).
++// El inventario vive en el repositorio (package.json + package-lock.json) y se revisa con npm audit.
++app.get('/lab/components', requireLogin, requireAdmin, (req, res) => res.send(page('Components', `<h2>Dependency review</h2><p>The dependency inventory is versioned in the repository (package.json and package-lock.json) and reviewed with <code>npm audit</code>. Versions are not published on this page.</p>`)));
+ app.get('/lab/auth', (req, res) => res.send(page('Authentication', `<h2>Authentication failures</h2><p>Weak demo passwords, no lockout/rate limit, no session rotation policy, and cookie flags missing.</p><form method="post" action="/login"><input name="username" placeholder="username"><input name="password" type="password" placeholder="password"><button>Login</button></form>`)));
+-app.get('/lab/integrity', (req, res) => res.send(page('Integrity', `<h2>Integrity failures</h2><p>Upload processing trusts client-provided file names and metadata. This toy route only records the name and does not write files.</p><form method="post"><input name="filename"><input name="checksum" placeholder="optional checksum"><button>Submit metadata</button></form><p>Task: define signed artifacts, validation, trusted sources, and safe CI/CD controls.</p>`)));
+-app.post('/lab/integrity', (req, res) => { uploads.push({ filename: String(req.body.filename || ''), checksum: String(req.body.checksum || ''), by: 'anonymous' }); res.send(page('Integrity', `<h2>Recorded metadata</h2><pre>${JSON.stringify(uploads.at(-1), null, 2)}</pre><p>No file is uploaded or executed.</p>`)); });
++// DÍA 3 (A08 - D3-04): el servidor deja de creer a ciegas en los metadatos del cliente.
++// Reglas (todas en el servidor):
++//  - Nombre de archivo por LISTA DE PERMITIDOS: empieza por letra o número, luego letras, números, . _ -
++//    (máx. 100). Sin / ni \, así que "../../etc/passwd" no es un nombre válido.
++//  - Solo extensiones esperadas.
++//  - Checksum obligatorio con formato SHA-256 (64 caracteres hexadecimales).
++//  - Autor = usuario de la sesión, con fecha; ya no "anonymous".
++//  - Máximo de registros en memoria, para que no crezca sin límite.
++const FILENAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/;
++const ALLOWED_EXTENSIONS = ['.pdf', '.png', '.jpg', '.txt'];
++const SHA256_PATTERN = /^[a-f0-9]{64}$/;
++const MAX_UPLOADS = 100;
++
++app.get('/lab/integrity', requireLogin, (req, res) => res.send(page('Integrity', `<h2>Submit file metadata</h2><form method="post"><label>File name <input name="filename" placeholder="report.pdf"></label><label>SHA-256 <input name="checksum" placeholder="64 hex characters"></label><button>Submit metadata</button></form><p>Allowed extensions: ${ALLOWED_EXTENSIONS.join(', ')}</p>`)));
++
++app.post('/lab/integrity', requireLogin, (req, res) => {
++  const filename = String(req.body.filename || '').trim();
++  const checksum = String(req.body.checksum || '').trim().toLowerCase();
++
++  // 1) Validación. Mensaje genérico y SIN reflejar la entrada (evita XSS y no da pistas).
++  const validName = FILENAME_PATTERN.test(filename) && ALLOWED_EXTENSIONS.includes(path.extname(filename).toLowerCase());
++  if (!validName || !SHA256_PATTERN.test(checksum)) {
++    return res.status(400).send(page('Integrity', '<p>Invalid metadata. Use a simple file name with an allowed extension and a SHA-256 checksum.</p><a href="/lab/integrity">Back</a>'));
++  }
++
++  // 2) Se registra con autor y fecha. El checksum queda marcado como "declarado por el cliente":
++  //    sin el archivo real, el servidor NO puede saber si es correcto. Para verificarlo de verdad
++  //    habría que calcular el SHA-256 del archivo recibido y compararlo con un valor de una fuente
++  //    confiable (o verificar una firma digital).
++  uploads.push({ filename, checksum, checksumStatus: 'declared-by-client (not verified)', by: req.user.username, at: new Date().toISOString() });
++  if (uploads.length > MAX_UPLOADS) uploads.shift(); // se descarta el registro más viejo
++
++  // 3) Salida escapada (defensa en profundidad: aunque la entrada ya está validada).
++  res.send(page('Integrity', `<h2>Recorded metadata</h2><pre>${escapeHtml(JSON.stringify(uploads.at(-1), null, 2))}</pre><p>No file is uploaded or executed.</p>`));
++});
+ app.get('/lab/logs', (req, res) => res.send(page('Logs', `<h2>Log viewer (unsafe rendering)</h2><p>Events are logged with user-controlled values and rendered without escaping.</p><pre>${logs.map(l => `${l.at} ${l.event} ${l.detail}`).join('\n')}</pre><p>Task: define structured logging, redaction, access controls, alerting, and safe log display.</p>`)));
+ app.get('/lab/ssrf', async (req, res) => {
+   const url = String(req.query.url || '');
+@@ -267,4 +338,17 @@ app.get('/lab/ssrf', async (req, res) => {
+   res.send(page('SSRF', `<h2>SSRF exercise (restricted mock)</h2><form><input name="url" size="70" value="${url}"><button>Request</button></form><pre>${result}</pre><p>Only the local mock service is reachable through this route. No arbitrary URL access.</p>`));
+ });
+ app.get('/health', (req, res) => res.json({ status: 'ok', app: 'owasp-week-lab' }));
++
++// DÍA 3 (A05 - D3-02): manejador de errores propio. Va AL FINAL, después de todas las rutas.
++// Express lo reconoce como manejador de errores porque recibe 4 parámetros (err, req, res, next).
++// - El detalle completo (traza) se registra en el SERVIDOR, donde lo ven los administradores.
++// - El cliente recibe solo un mensaje genérico, sin rutas internas ni nombres de módulos.
++app.use((err, req, res, next) => {
++  console.error(`[error] ${req.method} ${req.path}:`, err.stack || err);
++  // Errores del cliente (JSON mal formado = 400, cuerpo demasiado grande = 413) conservan su código.
++  const status = err.status >= 400 && err.status < 500 ? err.status : 500;
++  const message = status < 500 ? 'Bad request.' : 'Something went wrong. Please try again later.';
++  res.status(status).send(page('Error', `<p>${message}</p>`));
++});
++
+ app.listen(8080, '0.0.0.0', () => console.log('OWASP Week Lab listening on 8080'));
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 1393f18..fea59eb 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -5,9 +5,19 @@ services:
+     ports:
+       - "127.0.0.1:8080:8080"
+     environment:
+-      NODE_ENV: development
+-      SESSION_SECRET: lab-secret-do-not-use
++      # DÍA 3 (A05 - D3-02): modo producción. Express deja de enviar trazas al cliente
++      # y la cookie de sesión agrega el flag Secure (ver cookieFlags en server.js).
++      NODE_ENV: production
++      # DÍA 3 (A05 - D3-01): se eliminó SESSION_SECRET. El código no lo usaba y estaba
++      # escrito en un archivo versionado. Si en el futuro se necesita un secreto, debe venir
++      # de un archivo .env fuera del repositorio o de un gestor de secretos.
+       INTERNAL_SERVICE_URL: http://mock-internal:8090
++    # DÍA 3 (A05 - D3-02): endurecimiento del contenedor.
++    read_only: true            # el sistema de archivos es de solo lectura: nadie puede modificar el código en ejecución
++    cap_drop:
++      - ALL                    # se quitan todos los privilegios especiales de Linux (la app no necesita ninguno)
++    security_opt:
++      - no-new-privileges:true # el proceso no puede ganar más privilegios después de arrancar
+     depends_on:
+       - mock-internal
+     networks:

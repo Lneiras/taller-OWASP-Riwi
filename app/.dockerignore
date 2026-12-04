@@ -1,0 +1,10 @@
+# DÍA 3 (A05/A08 - D3-03): archivos que NO deben entrar a la imagen.
+# node_modules se instala dentro de la imagen con npm ci (no se copian módulos del equipo local).
+node_modules
+npm-debug.log
+# Archivos de construcción que la app no necesita en tiempo de ejecución.
+Dockerfile
+.dockerignore
+# Secretos locales: si algún día existe un .env, nunca debe quedar dentro de la imagen.
+.env
+.env.*

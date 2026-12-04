@@ -5,9 +5,19 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     environment:
-      NODE_ENV: development
-      SESSION_SECRET: lab-secret-do-not-use
+      # DÍA 3 (A05 - D3-02): modo producción. Express deja de enviar trazas al cliente
+      # y la cookie de sesión agrega el flag Secure (ver cookieFlags en server.js).
+      NODE_ENV: production
+      # DÍA 3 (A05 - D3-01): se eliminó SESSION_SECRET. El código no lo usaba y estaba
+      # escrito en un archivo versionado. Si en el futuro se necesita un secreto, debe venir
+      # de un archivo .env fuera del repositorio o de un gestor de secretos.
       INTERNAL_SERVICE_URL: http://mock-internal:8090
+    # DÍA 3 (A05 - D3-02): endurecimiento del contenedor.
+    read_only: true            # el sistema de archivos es de solo lectura: nadie puede modificar el código en ejecución
+    cap_drop:
+      - ALL                    # se quitan todos los privilegios especiales de Linux (la app no necesita ninguno)
+    security_opt:
+      - no-new-privileges:true # el proceso no puede ganar más privilegios después de arrancar
     depends_on:
       - mock-internal
     networks:
