@@ -18,10 +18,35 @@ services:
       - ALL                    # se quitan todos los privilegios especiales de Linux (la app no necesita ninguno)
     security_opt:
       - no-new-privileges:true # el proceso no puede ganar más privilegios después de arrancar
+    # DÍA 5 (A05 - D5-05): límites de recursos. Sin ellos, el contenedor podía usar TODA la memoria
+    # del equipo (LIMIT 3.663GiB en docker stats) y crear procesos sin tope.
+    mem_limit: 256m            # la app usa ~23 MiB: 256 MiB deja margen y protege al host
+    cpus: 0.5                  # como máximo medio núcleo de CPU
+    pids_limit: 100            # tope de procesos/hilos (la app usa ~11): frena una fork bomb
+    # DÍA 5 (A09 - D5-05): rotación de la salida del contenedor (donde van los eventos de seguridad
+    # desde el Día 4). Máximo 3 archivos de 10 MB: el log ya no puede llenar el disco del host.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # DÍA 5 (A05 - D5-05): healthcheck. Docker pregunta cada 30 s si la app responde en /health.
+    # Se usa node (ya está en la imagen) para no instalar curl ni wget.
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     depends_on:
-      - mock-internal
+      mock-internal:
+        condition: service_healthy # DÍA 5: la app arranca cuando el mock ya responde
+    # DÍA 5 (A10 - D5-04): la app está en DOS redes:
+    # - lab-net: red normal, necesaria para publicar el puerto 8080 en el equipo.
+    # - internal-net: red interna, la única por la que se llega al mock.
     networks:
       - lab-net
+      - internal-net
     restart: unless-stopped
 
   mock-internal:
@@ -29,10 +54,39 @@ services:
     container_name: owasp-week-lab-mock
     expose:
       - "8090"
+    # DÍA 5 (A05 - D5-03): el mock recibe el mismo endurecimiento que la app (Día 3).
+    # Antes: ReadOnly=false, CapDrop=[], SecOpt=[] y CapBnd=00000000a80425fb.
+    read_only: true            # no puede escribir en su sistema de archivos (ni siquiera en /tmp)
+    cap_drop:
+      - ALL                    # el techo de capacidades de Linux (CapBnd) pasa a 0
+    security_opt:
+      - no-new-privileges:true # no puede escalar privilegios con binarios setuid
+    # DÍA 5 (A05 - D5-05): límites de recursos y rotación de logs (el mock usa ~11 MiB).
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 50
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # DÍA 5 (A10 - D5-04): el mock SOLO está en la red interna. Ya no tiene ruta de salida
+    # (antes: "default via 172.19.0.1") y solo lab-app puede hablar con él.
     networks:
-      - lab-net
+      - internal-net
     restart: unless-stopped
 
 networks:
   lab-net:
     driver: bridge
+  # DÍA 5 (A10 - D5-04): red interna. internal: true = Docker no le da salida fuera de la red.
+  # Es una barrera de INFRAESTRUCTURA que se suma a la lista de permitidos del código (Día 4).
+  internal-net:
+    driver: bridge
+    internal: true

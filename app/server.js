@@ -105,21 +105,47 @@ const DUMMY_HASH = users[0].passwordHash;
 // Tras 5 fallos seguidos, la cuenta queda bloqueada 15 minutos.
 const MAX_FAILED = 5;
 const LOCK_MS = 15 * 60 * 1000;
-const failedLogins = new Map(); // username -> { count, lockedUntil }
+const failedLogins = new Map(); // username -> { count, lockedUntil, lastFailureAt }
 function isLocked(username) {
   const entry = failedLogins.get(username);
   return Boolean(entry && entry.lockedUntil > Date.now());
 }
-// DÍA 4 (A09 - D4-02): ahora devuelve true justo cuando la cuenta queda bloqueada,
+
+// DÍA 5 (A04/A07 - D5-06): el mapa de fallos ya no crece sin límite.
+// Antes guardaba CUALQUIER texto como clave (hasta ~10 KB) y nunca borraba nada:
+// un anónimo podía llenar la memoria con logins fallidos de usernames inventados.
+const MAX_TRACKED_USERNAMES = 5000;        // tope de entradas en el mapa
+const LOGIN_KEY_PATTERN = /^[a-zA-Z0-9_]{1,30}$/; // mismo formato que un username válido (máx. 30)
+
+// DÍA 4 (A09 - D4-02): devuelve true justo cuando la cuenta queda bloqueada,
 // para poder registrar ese momento en el log.
-function registerFailure(username) {
-  const entry = failedLogins.get(username) || { count: 0, lockedUntil: 0 };
+// DÍA 5 (D5-06): recibe también si la cuenta existe, para proteger siempre a las cuentas reales.
+function registerFailure(username, accountExists) {
+  // 1) Un texto con formato inválido no puede ser una cuenta: no se guarda (la clave nunca pasa de 30 caracteres).
+  if (!LOGIN_KEY_PATTERN.test(username)) return false;
+
+  // 2) Si el mapa está lleno, solo se siguen contando las cuentas que EXISTEN.
+  //    No se borran entradas viejas para hacer espacio: así un atacante no puede
+  //    "desbloquear" la cuenta de bob inundando el mapa con usernames inventados.
+  if (!failedLogins.has(username) && failedLogins.size >= MAX_TRACKED_USERNAMES && !accountExists) return false;
+
+  const entry = failedLogins.get(username) || { count: 0, lockedUntil: 0, lastFailureAt: 0 };
   entry.count += 1;
+  entry.lastFailureAt = Date.now();
   let lockedNow = false;
   if (entry.count >= MAX_FAILED) { entry.lockedUntil = Date.now() + LOCK_MS; entry.count = 0; lockedNow = true; }
   failedLogins.set(username, entry);
   return lockedNow;
 }
+
+// DÍA 5 (D5-06): limpieza periódica. Cada 5 minutos se borran las entradas que ya no sirven:
+// sin bloqueo vigente y sin fallos en los últimos 15 minutos.
+setInterval(() => {
+  const now = Date.now();
+  for (const [name, entry] of failedLogins) {
+    if (entry.lockedUntil <= now && now - entry.lastFailureAt > LOCK_MS) failedLogins.delete(name);
+  }
+}, 5 * 60 * 1000).unref(); // unref(): este temporizador no impide que el proceso termine
 
 // A07/A05: flags de la cookie. Secure solo en producción porque en local se usa http.
 function cookieFlags(maxAgeSeconds) {
@@ -172,7 +198,11 @@ function checkFailedLoginAlert(req) {
 }
 function requireLogin(req, res, next) {
   const user = cookieSession(req);
-  if (!user) return res.status(401).send(page('Unauthorized', '<p>Log in first. <a href="/login">Login</a></p>'));
+  if (!user) {
+    // DÍA 5 (A09 - D5-01): se registra el intento de entrar sin sesión a una página protegida.
+    logEvent(req, 'auth_required', `path=${req.path}`);
+    return res.status(401).send(page('Unauthorized', '<p>Log in first. <a href="/login">Login</a></p>'));
+  }
   req.user = user;
   next();
 }
@@ -209,7 +239,7 @@ app.post('/login', (req, res) => {
   // A02: se compara contra el hash, nunca contra texto plano.
   const ok = verifyPassword(password, user ? user.passwordHash : DUMMY_HASH) && Boolean(user);
   if (!ok) {
-    const lockedNow = registerFailure(username);
+    const lockedNow = registerFailure(username, Boolean(user)); // DÍA 5 (D5-06)
     logEvent(req, 'login_failure', `user=${logUser}`);
     if (lockedNow) logEvent(req, 'account_locked', `user=${logUser} minutes=15`);
     checkFailedLoginAlert(req);
@@ -246,7 +276,11 @@ app.get('/labs', (req, res) => res.send(page('Labs', `<h2>Lab menu</h2><ol><li><
 app.get('/lab/access', requireLogin, (req, res) => {
   // 1) Validar el formato: solo dígitos. Evita comparaciones flojas tipo "1002 " == 1002.
   const rawId = String(req.query.id || '');
-  if (!/^\d{1,10}$/.test(rawId)) return res.status(400).send(page('Bad request', '<p>Invalid invoice id.</p>'));
+  if (!/^\d{1,10}$/.test(rawId)) {
+    // DÍA 5 (A09 - D5-01): rechazo de validación. No se guarda la entrada cruda (puede ser un payload).
+    logEvent(req, 'validation_rejected', `user=${req.user.username} path=${req.path}`);
+    return res.status(400).send(page('Bad request', '<p>Invalid invoice id.</p>'));
+  }
   const invoice = invoices.find(i => i.id === Number(rawId));
 
   // 2) Verificar propiedad: el dueño o un admin. Si no, 404 (igual que "no existe")
@@ -272,6 +306,7 @@ app.get('/lab/injection', requireLogin, (req, res) => {
   if (q !== '') {
     // Comillas, espacios o símbolos no son válidos en un username: se rechaza sin reflejar la entrada.
     if (!USERNAME_PATTERN.test(q)) {
+      logEvent(req, 'validation_rejected', `user=${req.user.username} path=${req.path}`); // DÍA 5 (D5-01)
       return res.status(400).send(page('Bad request', '<p>Invalid search. Use only letters, numbers and _ (max 30).</p><a href="/lab/injection">Back</a>'));
     }
     found = users
@@ -314,20 +349,27 @@ app.post('/lab/design', requireLogin, (req, res) => {
   const coupon = COUPON_PATTERN.test(code) ? coupons.get(code) : undefined;
 
   // 1) Existe y está vigente. Mismo mensaje en los dos casos: no se confirma qué códigos son reales.
+  // DÍA 5 (A09 - D5-01): cada rechazo y cada canje queda registrado (abuso de lógica de negocio).
+  // El código solo se guarda si tiene formato válido; si no, "invalid_format" (no se guarda la entrada cruda).
+  const logCode = COUPON_PATTERN.test(code) ? code : 'invalid_format';
   if (!coupon || Date.now() > coupon.expiresAt) {
+    logEvent(req, 'coupon_rejected', `user=${req.user.username} code=${logCode} reason=invalid_or_expired`);
     return res.status(400).send(page('Coupon', '<p>Invalid or expired coupon.</p><a href="/lab/design">Back</a>'));
   }
   // 2) Elegibilidad: el rol del usuario debe estar permitido.
   if (!coupon.eligibleRoles.includes(req.user.role)) {
+    logEvent(req, 'coupon_rejected', `user=${req.user.username} code=${logCode} reason=not_eligible`);
     return res.status(403).send(page('Coupon', '<p>This account is not eligible for this coupon.</p><a href="/lab/design">Back</a>'));
   }
   // 3) Un solo uso por usuario.
   const redemptionKey = `${req.user.id}:${code}`;
   if (redeemedCoupons.has(redemptionKey)) {
+    logEvent(req, 'coupon_rejected', `user=${req.user.username} code=${logCode} reason=already_used`);
     return res.status(409).send(page('Coupon', '<p>This coupon has already been used.</p><a href="/lab/design">Back</a>'));
   }
   // Se registra el canje ANTES de responder, para que no pueda usarse otra vez.
   redeemedCoupons.add(redemptionKey);
+  logEvent(req, 'coupon_redeemed', `user=${req.user.username} code=${logCode} percent=${coupon.percent}`);
 
   // 4) Cálculo en el servidor, con el total del servidor.
   const discountAmount = Math.round(DEMO_CART_TOTAL * coupon.percent / 100);
@@ -368,6 +410,7 @@ app.post('/lab/integrity', requireLogin, (req, res) => {
   // 1) Validación. Mensaje genérico y SIN reflejar la entrada (evita XSS y no da pistas).
   const validName = FILENAME_PATTERN.test(filename) && ALLOWED_EXTENSIONS.includes(path.extname(filename).toLowerCase());
   if (!validName || !SHA256_PATTERN.test(checksum)) {
+    logEvent(req, 'validation_rejected', `user=${req.user.username} path=${req.path}`); // DÍA 5 (D5-01)
     return res.status(400).send(page('Integrity', '<p>Invalid metadata. Use a simple file name with an allowed extension and a SHA-256 checksum.</p><a href="/lab/integrity">Back</a>'));
   }
 
@@ -385,6 +428,8 @@ app.post('/lab/integrity', requireLogin, (req, res) => {
 // de diagnóstico del Día 3) y CADA campo se escapa antes de insertarlo en el HTML.
 // Así un username o una URL con etiquetas se ve como texto y no se interpreta (XSS almacenado).
 app.get('/lab/logs', requireLogin, requireAdmin, (req, res) => {
+  // DÍA 5 (A09 - D5-01): la consulta del visor también se audita (quién revisó los logs y cuándo).
+  logEvent(req, 'log_viewed', `user=${req.user.username}`);
   const lines = logs.map(l => `${escapeHtml(l.at)} ${escapeHtml(l.event)} ${escapeHtml(l.detail)}`).join('\n');
   res.send(page('Logs', `<h2>Security log</h2><p>Last ${logs.length} events (newest last). The full history is written to the container output.</p><pre>${lines}</pre>`));
 });
@@ -396,7 +441,30 @@ app.get('/lab/logs', requireLogin, requireAdmin, (req, res) => {
 const INTERNAL_BASE = process.env.INTERNAL_SERVICE_URL || 'http://mock-internal:8090';
 const ALLOWED_INTERNAL_URLS = new Set([new URL('/health', INTERNAL_BASE).href]);
 const SSRF_TIMEOUT_MS = 3000;     // tiempo máximo de espera de la petición interna
-const MAX_RESPONSE_CHARS = 2000;  // máximo de caracteres que se muestran de la respuesta
+// DÍA 5 (A10 - D5-02): el límite ahora es de BYTES leídos, no de caracteres mostrados.
+const MAX_RESPONSE_BYTES = 2000;  // máximo de bytes que se leen de la respuesta interna
+
+// DÍA 5 (A10 - D5-02): lee el cuerpo POR PARTES y deja de leer al llegar al límite.
+// Antes, response.text() cargaba la respuesta COMPLETA en memoria y recién después se recortaba:
+// una respuesta enorme (y rápida, dentro de los 3 s) consumía toda esa memoria igual.
+async function readBodyWithLimit(response, maxBytes) {
+  if (!response.body) return ''; // respuestas sin cuerpo (por ejemplo, 204)
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read(); // value = un trozo (Uint8Array) de la respuesta
+    if (done) break;
+    if (total + value.length > maxBytes) {
+      chunks.push(value.subarray(0, maxBytes - total)); // solo lo que cabe hasta el límite
+      await reader.cancel(); // corta la descarga: el resto NUNCA llega a la memoria
+      return Buffer.concat(chunks).toString('utf8') + '...[truncated]';
+    }
+    chunks.push(value);
+    total += value.length;
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 app.get('/lab/ssrf', requireLogin, async (req, res) => {
   const url = String(req.query.url || '');
@@ -417,8 +485,7 @@ app.get('/lab/ssrf', requireLogin, async (req, res) => {
           redirect: 'error',                            // no sigue redirecciones: no puede terminar en otro destino
           signal: AbortSignal.timeout(SSRF_TIMEOUT_MS)  // corta la petición si tarda más de 3 segundos
         });
-        const text = await response.text();
-        result = text.length > MAX_RESPONSE_CHARS ? text.slice(0, MAX_RESPONSE_CHARS) + '...[truncated]' : text;
+        result = await readBodyWithLimit(response, MAX_RESPONSE_BYTES); // DÍA 5 (D5-02)
         logEvent(req, 'ssrf_request', `user=${req.user.username} url=${target} status=${response.status}`);
       } catch (e) {
         // El detalle técnico va al log; el usuario solo ve un mensaje genérico.
