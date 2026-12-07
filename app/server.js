@@ -110,11 +110,15 @@ function isLocked(username) {
   const entry = failedLogins.get(username);
   return Boolean(entry && entry.lockedUntil > Date.now());
 }
+// DÍA 4 (A09 - D4-02): ahora devuelve true justo cuando la cuenta queda bloqueada,
+// para poder registrar ese momento en el log.
 function registerFailure(username) {
   const entry = failedLogins.get(username) || { count: 0, lockedUntil: 0 };
   entry.count += 1;
-  if (entry.count >= MAX_FAILED) { entry.lockedUntil = Date.now() + LOCK_MS; entry.count = 0; }
+  let lockedNow = false;
+  if (entry.count >= MAX_FAILED) { entry.lockedUntil = Date.now() + LOCK_MS; entry.count = 0; lockedNow = true; }
   failedLogins.set(username, entry);
+  return lockedNow;
 }
 
 // A07/A05: flags de la cookie. Secure solo en producción porque en local se usa http.
@@ -122,10 +126,49 @@ function cookieFlags(maxAgeSeconds) {
   const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
   return `Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSeconds}${secure}`;
 }
+// DÍA 4 (A09 - D4-02): registro de eventos de seguridad.
+const MAX_LOGS = 200;          // eventos que se guardan en memoria para el visor
+const MAX_DETAIL_LENGTH = 200; // un detalle más largo se recorta
+
+// Limpia un valor ANTES de guardarlo en el log:
+// - Los saltos de línea se guardan como el texto visible "\n" y "\r": así nadie puede partir
+//   una línea en dos y fabricar un evento falso (log injection, CWE-117).
+// - Cualquier otro carácter de control (tabulador, etc.) se cambia por "?".
+// - Los valores largos se recortan para que nadie llene el log con textos enormes.
+function sanitizeForLog(value) {
+  const clean = String(value)
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/[\x00-\x1f\x7f]/g, '?');
+  return clean.length > MAX_DETAIL_LENGTH ? clean.slice(0, MAX_DETAIL_LENGTH) + '...[truncated]' : clean;
+}
+
 function logEvent(req, event, detail) {
-  // A09: logs contain untrusted strings and are exposed to the viewer route.
-  logs.push({ at: new Date().toISOString(), event, detail: String(detail), ip: req.socket.remoteAddress });
-  if (logs.length > 200) logs.shift();
+  const entry = { at: new Date().toISOString(), event, detail: sanitizeForLog(detail), ip: req.socket.remoteAddress };
+  logs.push(entry);
+  if (logs.length > MAX_LOGS) logs.shift(); // el visor solo guarda los últimos 200
+  // Copia de cada evento en la salida estándar, como JSON en una sola línea.
+  // Docker guarda esa salida FUERA del proceso: no se pierde con el límite de 200
+  // ni con un reinicio, y se consulta con "docker compose logs lab-app".
+  console.log(JSON.stringify({ type: 'security_event', ...entry }));
+}
+
+// DÍA 4 (A09 - D4-02): alerta simple de fuerza bruta y password spraying.
+// Cuenta los logins fallidos de TODA la app (no por cuenta) en una ventana de 1 minuto.
+// El bloqueo del Día 1 es por cuenta, así que no ve a quien prueba un usuario distinto cada vez.
+const ALERT_WINDOW_MS = 60 * 1000;
+const ALERT_THRESHOLD = 20;
+let recentFailures = []; // momentos (en ms) de los fallos del último minuto
+let lastAlertAt = 0;
+function checkFailedLoginAlert(req) {
+  const now = Date.now();
+  recentFailures.push(now);
+  recentFailures = recentFailures.filter(t => now - t < ALERT_WINDOW_MS); // se descartan los viejos
+  // Como máximo una alerta por minuto, para que la propia alerta no inunde el log.
+  if (recentFailures.length >= ALERT_THRESHOLD && now - lastAlertAt > ALERT_WINDOW_MS) {
+    lastAlertAt = now;
+    logEvent(req, 'security_alert', `failed_logins=${recentFailures.length} window=60s`);
+  }
 }
 function requireLogin(req, res, next) {
   const user = cookieSession(req);
@@ -137,6 +180,8 @@ function requireLogin(req, res, next) {
 // Se usa DESPUÉS de requireLogin, porque necesita req.user.
 function requireAdmin(req, res, next) {
   if (req.user.role !== 'admin') {
+    // DÍA 4 (A09 - D4-02): el intento de entrar a una página de admin queda registrado.
+    logEvent(req, 'access_denied_admin', `user=${req.user.username} path=${req.path}`);
     return res.status(403).send(page('Forbidden', '<p>This page is only available to administrators.</p>'));
   }
   next();
@@ -147,18 +192,27 @@ app.get('/login', (req, res) => res.send(page('Login', `<h2>Login</h2><form meth
 app.post('/login', (req, res) => {
   const username = String(req.body.username || '');
   const password = String(req.body.password || '');
-  logEvent(req, 'login_attempt', username || '(blank)');
+
+  // DÍA 4 (A09 - D4-02): ya no se registra un "intento" ANTES de saber qué pasó, sino el RESULTADO
+  // (login_success, login_failure, login_blocked, account_locked).
+  // Redacción: solo se guarda el username si la cuenta EXISTE. Si no existe se guarda "unknown",
+  // porque ese texto puede ser una contraseña escrita por error en el campo equivocado.
+  const user = users.find(u => u.username === username);
+  const logUser = user ? user.username : 'unknown';
 
   // A07: si la cuenta está bloqueada, se responde 429 sin siquiera verificar la clave.
   if (isLocked(username)) {
+    logEvent(req, 'login_blocked', `user=${logUser} reason=account_locked`);
     return res.status(429).send(page('Login locked', '<p>Too many failed attempts. Try again later.</p><a href="/login">Back</a>'));
   }
 
   // A02: se compara contra el hash, nunca contra texto plano.
-  const user = users.find(u => u.username === username);
   const ok = verifyPassword(password, user ? user.passwordHash : DUMMY_HASH) && Boolean(user);
   if (!ok) {
-    registerFailure(username);
+    const lockedNow = registerFailure(username);
+    logEvent(req, 'login_failure', `user=${logUser}`);
+    if (lockedNow) logEvent(req, 'account_locked', `user=${logUser} minutes=15`);
+    checkFailedLoginAlert(req);
     // A07: mensaje genérico; no se refleja el username (evita enumeración y XSS).
     return res.status(401).send(page('Login failed', '<p>Invalid username or password.</p><a href="/login">Try again</a>'));
   }
@@ -173,9 +227,13 @@ app.post('/login', (req, res) => {
   sessions.set(sid, { userId: user.id, expiresAt: Date.now() + SESSION_TTL_MS });
   // A07/A05: HttpOnly (JS no puede leerla), SameSite=Strict (mitiga CSRF), Max-Age (expira).
   res.setHeader('Set-Cookie', `sid=${sid}; ${cookieFlags(SESSION_TTL_MS / 1000)}`);
+  logEvent(req, 'login_success', `user=${user.username}`); // DÍA 4 (A09 - D4-02)
   res.redirect('/dashboard');
 });
 app.get('/logout', (req, res) => {
+  // DÍA 4 (A09 - D4-02): se registra quién cerró sesión (se busca ANTES de borrar la sesión).
+  const current = cookieSession(req);
+  if (current) logEvent(req, 'logout', `user=${current.username}`);
   const sid = getSid(req);
   if (sid) sessions.delete(sid); // se invalida la sesión en el servidor, no solo en el navegador
   res.setHeader('Set-Cookie', `sid=; ${cookieFlags(0)}`); // Max-Age=0 borra la cookie
@@ -323,19 +381,55 @@ app.post('/lab/integrity', requireLogin, (req, res) => {
   // 3) Salida escapada (defensa en profundidad: aunque la entrada ya está validada).
   res.send(page('Integrity', `<h2>Recorded metadata</h2><pre>${escapeHtml(JSON.stringify(uploads.at(-1), null, 2))}</pre><p>No file is uploaded or executed.</p>`));
 });
-app.get('/lab/logs', (req, res) => res.send(page('Logs', `<h2>Log viewer (unsafe rendering)</h2><p>Events are logged with user-controlled values and rendered without escaping.</p><pre>${logs.map(l => `${l.at} ${l.event} ${l.detail}`).join('\n')}</pre><p>Task: define structured logging, redaction, access controls, alerting, and safe log display.</p>`)));
-app.get('/lab/ssrf', async (req, res) => {
+// DÍA 4 (A09 - D4-01): el visor de logs es solo para administradores (igual que las páginas
+// de diagnóstico del Día 3) y CADA campo se escapa antes de insertarlo en el HTML.
+// Así un username o una URL con etiquetas se ve como texto y no se interpreta (XSS almacenado).
+app.get('/lab/logs', requireLogin, requireAdmin, (req, res) => {
+  const lines = logs.map(l => `${escapeHtml(l.at)} ${escapeHtml(l.event)} ${escapeHtml(l.detail)}`).join('\n');
+  res.send(page('Logs', `<h2>Security log</h2><p>Last ${logs.length} events (newest last). The full history is written to the container output.</p><pre>${lines}</pre>`));
+});
+
+// DÍA 4 (A10 - D4-03): el SERVIDOR decide a qué recursos internos se puede llamar.
+// - La dirección base sale de la configuración (docker-compose.yml), no del usuario.
+// - Lista de PERMITIDOS con URL completas: no basta con que el host coincida, también la ruta.
+//   Para este ejercicio solo se permite el health check; /metadata-demo y /admin-demo quedan fuera.
+const INTERNAL_BASE = process.env.INTERNAL_SERVICE_URL || 'http://mock-internal:8090';
+const ALLOWED_INTERNAL_URLS = new Set([new URL('/health', INTERNAL_BASE).href]);
+const SSRF_TIMEOUT_MS = 3000;     // tiempo máximo de espera de la petición interna
+const MAX_RESPONSE_CHARS = 2000;  // máximo de caracteres que se muestran de la respuesta
+
+app.get('/lab/ssrf', requireLogin, async (req, res) => {
   const url = String(req.query.url || '');
-  let result = 'Enter a URL to request the mock internal service.';
+  let result = 'Enter a URL to request an internal resource.';
   if (url) {
-    // SSRF-like behavior is intentionally restricted to the single mock service host.
-    if (!url.startsWith('http://mock-internal:8090/')) result = 'Blocked by lab guard: only the mock internal service URL is accepted.';
-    else {
-      try { const response = await fetch(url); result = await response.text(); }
-      catch (e) { result = `Mock service error: ${e.message}`; }
+    // new URL() NORMALIZA la dirección antes de compararla: "/health/../metadata-demo"
+    // pasa a ser "/metadata-demo" y "HTTP://MOCK-INTERNAL:8090" pasa a minúsculas.
+    // Si el texto no es una URL válida, lanza un error y se trata como bloqueada.
+    let target = null;
+    try { target = new URL(url).href; } catch { target = null; }
+
+    if (!target || !ALLOWED_INTERNAL_URLS.has(target)) {
+      logEvent(req, 'ssrf_blocked', `user=${req.user.username} url=${url}`);
+      result = 'Blocked: only allow-listed internal resources can be requested.';
+    } else {
+      try {
+        const response = await fetch(target, {
+          redirect: 'error',                            // no sigue redirecciones: no puede terminar en otro destino
+          signal: AbortSignal.timeout(SSRF_TIMEOUT_MS)  // corta la petición si tarda más de 3 segundos
+        });
+        const text = await response.text();
+        result = text.length > MAX_RESPONSE_CHARS ? text.slice(0, MAX_RESPONSE_CHARS) + '...[truncated]' : text;
+        logEvent(req, 'ssrf_request', `user=${req.user.username} url=${target} status=${response.status}`);
+      } catch (e) {
+        // El detalle técnico va al log; el usuario solo ve un mensaje genérico.
+        logEvent(req, 'ssrf_error', `user=${req.user.username} url=${target} error=${e.name}`);
+        result = 'The internal service is not available right now.';
+      }
     }
   }
-  res.send(page('SSRF', `<h2>SSRF exercise (restricted mock)</h2><form><input name="url" size="70" value="${url}"><button>Request</button></form><pre>${result}</pre><p>Only the local mock service is reachable through this route. No arbitrary URL access.</p>`));
+  // La URL (en el atributo value) y la respuesta (en el pre) se escapan: el texto del servicio
+  // interno es text/plain, pero aquí se inserta dentro de una página HTML.
+  res.send(page('SSRF', `<h2>Internal resource request</h2><form><input name="url" size="70" value="${escapeHtml(url)}"><button>Request</button></form><pre>${escapeHtml(result)}</pre><p>Only allow-listed internal resources can be requested.</p>`));
 });
 app.get('/health', (req, res) => res.json({ status: 'ok', app: 'owasp-week-lab' }));
 
